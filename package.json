@@ -1,0 +1,13 @@
+{
+  "description": "Zero-dependency HLS + YouTube relay for the NOIR TV website (deployed on Altare).",
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "MIT",
+  "main": "server.js",
+  "name": "noir-relay",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "version": "1.0.0"
+}
