@@ -25,6 +25,32 @@ const { Readable } = require('stream');
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const MAX_REDIRECTS = 5;
 const UPSTREAM_TIMEOUT_MS = 30000;
+// Hard deadline for one upstream fetch including redirects: the
+// per-request timeout alone does not bound a redirect chain, and a
+// hung googlevideo edge would otherwise hold the client forever.
+const UPSTREAM_DEADLINE_MS = 45000;
+
+// Short-lived cache for playlist responses: a manifest fetch from
+// googlevideo can take 10-30s from this server, and the player asks
+// for the same playlist twice in a row (relay race probe, then
+// hls.js). Caching the playlist for 60s makes the second fetch
+// instant. Only small 200 playlist bodies, never Range responses.
+const PLAYLIST_CACHE_TTL_MS = 60000;
+const PLAYLIST_CACHE_MAX = 100;
+const playlistCache = new Map(); // targetUrl -> { statusCode, headers, body, finalUrl, expiresAt }
+function playlistCacheGet(targetUrl) {
+  const hit = playlistCache.get(targetUrl);
+  if (!hit) return null;
+  if (Date.now() > hit.expiresAt) { playlistCache.delete(targetUrl); return null; }
+  return hit;
+}
+function playlistCachePut(targetUrl, entry) {
+  if (playlistCache.size >= PLAYLIST_CACHE_MAX) {
+    const oldest = playlistCache.keys().next().value;
+    if (oldest !== undefined) playlistCache.delete(oldest);
+  }
+  playlistCache.set(targetUrl, { ...entry, expiresAt: Date.now() + PLAYLIST_CACHE_TTL_MS });
+}
 
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
@@ -465,7 +491,10 @@ async function handleYtApi(reqUrl, req, res) {
 
 // Fetch an upstream URL, following redirects (max 5). Resolves with the
 // final status, headers, buffered body and final URL after redirects.
-function fetchUpstream(targetUrl, clientRange, redirectsLeft) {
+// The deadline bounds the WHOLE fetch including redirects: each hop
+// gets at most the remaining time, so a hung edge fails fast instead
+// of holding the client past every per-hop timeout.
+function fetchUpstream(targetUrl, clientRange, redirectsLeft, deadline = Date.now() + UPSTREAM_DEADLINE_MS) {
   return new Promise((resolve, reject) => {
     let urlObj;
     try {
@@ -476,9 +505,34 @@ function fetchUpstream(targetUrl, clientRange, redirectsLeft) {
     if (urlObj.protocol !== 'http:' && urlObj.protocol !== 'https:') {
       return reject(new Error('only http(s) urls are allowed'));
     }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return reject(new Error('upstream timeout'));
     const lib = urlObj.protocol === 'https:' ? https : http;
     const headers = { 'User-Agent': USER_AGENT, Accept: '*/*' };
     if (clientRange) headers.Range = clientRange;
+
+    // An explicit timer: req.setTimeout() only fires once the socket
+    // is assigned AND connected, so a blackholed TCP connect (SYN,
+    // no reply — what a bad googlevideo edge does) would hang
+    // forever. This timer bounds the whole request including connect
+    // and redirect hops, and is cleared on every settle path.
+    let settled = false;
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+    const succeed = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      try { req.destroy(new Error('upstream timeout')); } catch { /* already gone */ }
+      fail(new Error('upstream timeout'));
+    }, remaining);
 
     const req = lib.request(urlObj, { method: 'GET', headers }, (res) => {
       if (
@@ -488,27 +542,24 @@ function fetchUpstream(targetUrl, clientRange, redirectsLeft) {
       ) {
         res.resume(); // drain, then follow
         const next = new URL(res.headers.location, urlObj).href;
-        return fetchUpstream(next, clientRange, redirectsLeft - 1).then(
-          resolve,
-          reject
+        return fetchUpstream(next, clientRange, redirectsLeft - 1, deadline).then(
+          succeed,
+          fail
         );
       }
       const chunks = [];
       res.on('data', (chunk) => chunks.push(chunk));
       res.on('end', () =>
-        resolve({
+        succeed({
           statusCode: res.statusCode,
           headers: res.headers,
           body: Buffer.concat(chunks),
           finalUrl: targetUrl,
         })
       );
-      res.on('error', reject);
+      res.on('error', fail);
     });
-    req.on('error', reject);
-    req.setTimeout(UPSTREAM_TIMEOUT_MS, () =>
-      req.destroy(new Error('upstream timeout'))
-    );
+    req.on('error', fail);
     req.end();
   });
 }
@@ -561,14 +612,22 @@ const server = http.createServer(async (req, res) => {
         return res.end('missing url parameter');
       }
 
-      let upstream;
-      try {
-        upstream = await fetchUpstream(target, req.headers.range, MAX_REDIRECTS);
-      } catch (err) {
-        res.writeHead(502, { 'Content-Type': 'text/plain' });
-        return res.end(
-          'bad gateway: ' + (err && err.message ? err.message : 'upstream fetch failed')
-        );
+      // Serve a cached playlist when we have one (no Range: playlists
+      // are always fetched whole). The player asks for the same
+      // playlist twice in a row (race probe, then hls.js).
+      const useCache = !req.headers.range;
+      let upstream = useCache ? playlistCacheGet(target) : null;
+      const fromCache = !!upstream;
+      const cacheStatus = fromCache ? 'hit' : (useCache ? 'miss' : 'skip');
+      if (!upstream) {
+        try {
+          upstream = await fetchUpstream(target, req.headers.range, MAX_REDIRECTS);
+        } catch (err) {
+          res.writeHead(502, { 'Content-Type': 'text/plain' });
+          return res.end(
+            'bad gateway: ' + (err && err.message ? err.message : 'upstream fetch failed')
+          );
+        }
       }
 
       const contentType =
@@ -577,6 +636,7 @@ const server = http.createServer(async (req, res) => {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Headers': 'Range, Content-Type',
         'Content-Type': contentType,
+        'X-Relay-Cache': cacheStatus,
       };
       // Pass through the headers a player needs for seeking / partial content.
       if (upstream.headers['accept-ranges']) {
@@ -599,6 +659,11 @@ const server = http.createServer(async (req, res) => {
           rewritePlaylist(body.toString('utf8'), upstream.finalUrl),
           'utf8'
         );
+        // Cache the raw playlist so the player's second fetch of the
+        // same URL is instant (only small bodies).
+        if (useCache && !fromCache && upstream.body.length <= 512 * 1024) {
+          playlistCachePut(target, upstream);
+        }
       }
       outHeaders['Content-Length'] = body.length;
 
