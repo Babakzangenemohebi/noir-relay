@@ -8,8 +8,10 @@
 //                       every playlist URI to the same /hls?url= form so the
 //                       browser never fetches a filtered host directly.
 //   YouTube (added 2026-12-05) — same /yt/* routes as the Cloudflare worker:
-//   GET /yt/search?q=..   -> innertube WEB search, simplified JSON
+//   GET /yt/search?q=..   -> innertube WEB search, simplified JSON (videos + channels)
 //   GET /yt/player?videoId=.. -> innertube VISIONOS player (HLS manifest URL)
+//   GET /yt/channel?id=UC.. -> channel header + videos + playlists (browse)
+//   GET /yt/playlist?id=PL.. -> playlist header + videos (browse VL..)
 //   GET /yt/video?url=..  -> byte proxy for *.googlevideo.com (Range ok)
 //   GET /yt/thumb?url=..  -> thumbnail proxy (i.ytimg.com / yt3.ggpht.com)
 //   GET|POST /yt/api?url=.. -> dumb proxy for YouTube Data API v3
@@ -194,8 +196,220 @@ function ytTextRuns(obj) {
   return ((obj && obj.runs) || []).map((r) => r.text || '').join('') || (obj && obj.simpleText) || '';
 }
 
+function mapVideoRenderer(v) {
+  if (!v || !v.videoId) return null;
+  const thumbs = (v.thumbnail && v.thumbnail.thumbnails) || [];
+  return {
+    videoId: v.videoId,
+    title: ytTextRuns(v.title),
+    channel: ytTextRuns(v.ownerText || v.shortBylineText),
+    channelId:
+      ((v.ownerText || v.shortBylineText) &&
+        (v.ownerText || v.shortBylineText).runs &&
+        (v.ownerText || v.shortBylineText).runs[0] &&
+        (v.ownerText || v.shortBylineText).runs[0].navigationEndpoint &&
+        (v.ownerText || v.shortBylineText).runs[0].navigationEndpoint.browseEndpoint &&
+        (v.ownerText || v.shortBylineText).runs[0].navigationEndpoint.browseEndpoint.browseId) ||
+      v.channelId ||
+      '',
+    thumbnail: thumbs.length ? thumbs[thumbs.length - 1].url : '',
+    duration: (v.lengthText && v.lengthText.simpleText) || '',
+    views: (v.viewCountText && v.viewCountText.simpleText) || '',
+    published: (v.publishedTimeText && v.publishedTimeText.simpleText) || '',
+    isLive: (v.badges || []).some(
+      (b) => b.metadataBadgeRenderer && b.metadataBadgeRenderer.label === 'LIVE',
+    ),
+  };
+}
+
+function mapChannelRenderer(c) {
+  if (!c || !c.channelId) return null;
+  const thumbs = (c.thumbnail && c.thumbnail.thumbnails) || [];
+  // NOTE (verified live 2026-12-08): YouTube's current WEB search puts
+  // the @handle in subscriberCountText and the subscriber count in
+  // videoCountText — the field names no longer match their contents.
+  return {
+    channelId: c.channelId,
+    title: ytTextRuns(c.title),
+    handle: ytTextRuns(c.subscriberCountText),
+    avatar: thumbs.length ? thumbs[thumbs.length - 1].url : '',
+    subscribers: ytTextRuns(c.videoCountText),
+    description: ytTextRuns(c.descriptionSnippet),
+    verified: (c.badges || []).some(
+      (b) =>
+        b.metadataBadgeRenderer &&
+        (b.metadataBadgeRenderer.style === 'BADGE_STYLE_TYPE_VERIFIED' ||
+          b.metadataBadgeRenderer.tooltip === 'Verified'),
+    ),
+  };
+}
+
+function mapPlaylistRenderer(p) {
+  if (!p || !p.playlistId) return null;
+  const thumbs =
+    (p.thumbnails && p.thumbnails[0] && p.thumbnails[0].thumbnails) ||
+    (p.thumbnail && p.thumbnail.thumbnails) ||
+    [];
+  return {
+    playlistId: p.playlistId,
+    title: ytTextRuns(p.title),
+    channel: ytTextRuns(p.shortBylineText),
+    channelId:
+      (p.shortBylineText &&
+        p.shortBylineText.runs &&
+        p.shortBylineText.runs[0] &&
+        p.shortBylineText.runs[0].navigationEndpoint &&
+        p.shortBylineText.runs[0].navigationEndpoint.browseEndpoint &&
+        p.shortBylineText.runs[0].navigationEndpoint.browseEndpoint.browseId) ||
+      '',
+    thumbnail: thumbs.length ? thumbs[thumbs.length - 1].url : '',
+    videoCount: ytTextRuns(p.videoCountText),
+  };
+}
+
+// YouTube's current channel-tab shape: items are lockupViewModel
+// (not videoRenderer). contentType tells videos from playlists.
+// Verified live 2026-12-08 against BBC Earth.
+function lockupSources(img) {
+  const tvm = img && img.thumbnailViewModel;
+  if (tvm && tvm.image && Array.isArray(tvm.image.sources) && tvm.image.sources.length) {
+    return tvm.image.sources;
+  }
+  const ctv = img && img.collectionThumbnailViewModel;
+  const pt =
+    ctv &&
+    ctv.primaryThumbnail &&
+    ctv.primaryThumbnail.thumbnailViewModel &&
+    ctv.primaryThumbnail.thumbnailViewModel.image;
+  if (pt && Array.isArray(pt.sources) && pt.sources.length) return pt.sources;
+  return [];
+}
+
+function mapLockupViewModel(lv, channelTitle) {
+  if (!lv || !lv.contentId) return null;
+  const sources = lockupSources(lv.contentImage);
+  const thumb = sources.length ? sources[sources.length - 1].url : '';
+  const md = (lv.metadata && lv.metadata.lockupMetadataViewModel) || {};
+  const title = (md.title && md.title.content) || '';
+  const rows =
+    (md.metadata &&
+      md.metadata.contentMetadataViewModel &&
+      md.metadata.contentMetadataViewModel.metadataRows) ||
+    [];
+  const texts = (((rows[0] || {}).metadataParts) || [])
+    .map((p) => (p.text && p.text.content) || '')
+    .filter(Boolean);
+  // Video duration lives in the thumbnail's bottom overlay badge.
+  let duration = '';
+  const tvm = (lv.contentImage && lv.contentImage.thumbnailViewModel) || {};
+  for (const o of tvm.overlays || []) {
+    const badges = (o.thumbnailBottomOverlayViewModel && o.thumbnailBottomOverlayViewModel.badges) || [];
+    for (const b of badges) {
+      const t = b.thumbnailBadgeViewModel && b.thumbnailBadgeViewModel.text;
+      if (typeof t === 'string' && /^\d+:\d+/.test(t)) duration = t;
+    }
+  }
+  // Playlist size lives in the collection thumbnail's overlay badge.
+  let videoCount = '';
+  const ctv = (lv.contentImage && lv.contentImage.collectionThumbnailViewModel) || {};
+  const pt = (ctv.primaryThumbnail && ctv.primaryThumbnail.thumbnailViewModel) || {};
+  for (const o of pt.overlays || []) {
+    const badges =
+      (o.thumbnailOverlayBadgeViewModel && o.thumbnailOverlayBadgeViewModel.thumbnailBadges) || [];
+    for (const b of badges) {
+      const t = b.thumbnailBadgeViewModel && b.thumbnailBadgeViewModel.text;
+      if (typeof t === 'string' && /video/i.test(t)) videoCount = t;
+    }
+  }
+  if (lv.contentType === 'LOCKUP_CONTENT_TYPE_PLAYLIST' || videoCount) {
+    return {
+      kind: 'playlist',
+      playlistId: lv.contentId,
+      title,
+      channel: channelTitle || '',
+      thumbnail: thumb,
+      videoCount: videoCount || texts.join(' • '),
+    };
+  }
+  return {
+    kind: 'video',
+    videoId: lv.contentId,
+    title,
+    channel: channelTitle || '',
+    thumbnail: thumb,
+    duration,
+    views: texts[0] || '',
+    published: texts[1] || '',
+  };
+}
+
+// Collect videoRenderer / playlistRenderer / lockupViewModel items
+// anywhere under `node` (channel tabs nest them in grid / richGrid /
+// shelf renderers in varying shapes). Depth-bounded; the caller dedups
+// and caps the result.
+function collectBrowseItems(node, out, depth = 0) {
+  if (!node || depth > 20) return;
+  if (Array.isArray(node)) {
+    for (const el of node) collectBrowseItems(el, out, depth + 1);
+    return;
+  }
+  if (typeof node !== 'object') return;
+  const v = node.videoRenderer || node.gridVideoRenderer;
+  if (v && v.videoId) {
+    const m = mapVideoRenderer(v);
+    if (m) out.videos.push(m);
+  }
+  const pv = node.playlistVideoRenderer;
+  if (pv && pv.videoId) {
+    const m = mapVideoRenderer(pv);
+    if (m) out.videos.push(m);
+  }
+  const p = node.playlistRenderer || node.gridPlaylistRenderer;
+  if (p && p.playlistId) {
+    const m = mapPlaylistRenderer(p);
+    if (m) out.playlists.push(m);
+  }
+  const lv = node.lockupViewModel;
+  if (lv && lv.contentId) {
+    const m = mapLockupViewModel(lv, out.channelTitle || '');
+    if (m) {
+      if (m.kind === 'playlist') out.playlists.push(m);
+      else out.videos.push(m);
+    }
+  }
+  for (const k of Object.keys(node)) {
+    if (
+      k === 'videoRenderer' ||
+      k === 'gridVideoRenderer' ||
+      k === 'playlistVideoRenderer' ||
+      k === 'playlistRenderer' ||
+      k === 'gridPlaylistRenderer' ||
+      k === 'lockupViewModel'
+    ) {
+      continue;
+    }
+    collectBrowseItems(node[k], out, depth + 1);
+  }
+}
+
+function dedupBy(list, key) {
+  const seen = new Set();
+  return list.filter((it) => {
+    const k = it && it[key];
+    if (!k || seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+function pickThumb(thumbsObj) {
+  const thumbs = (thumbsObj && thumbsObj.thumbnails) || [];
+  return thumbs.length ? thumbs[thumbs.length - 1].url : '';
+}
+
 function parseSearchResults(data) {
   const videos = [];
+  const channels = [];
   try {
     const sections =
       (data &&
@@ -208,35 +422,16 @@ function parseSearchResults(data) {
     for (const sec of sections) {
       const items = (sec && sec.itemSectionRenderer && sec.itemSectionRenderer.contents) || [];
       for (const it of items) {
-        const v = it && it.videoRenderer;
-        if (!v || !v.videoId) continue;
-        const thumbs = (v.thumbnail && v.thumbnail.thumbnails) || [];
-        videos.push({
-          videoId: v.videoId,
-          title: ytTextRuns(v.title),
-          channel: ytTextRuns(v.ownerText),
-          channelId:
-            (v.ownerText &&
-              v.ownerText.runs &&
-              v.ownerText.runs[0] &&
-              v.ownerText.runs[0].navigationEndpoint &&
-              v.ownerText.runs[0].navigationEndpoint.browseEndpoint &&
-              v.ownerText.runs[0].navigationEndpoint.browseEndpoint.browseId) ||
-            '',
-          thumbnail: thumbs.length ? thumbs[thumbs.length - 1].url : '',
-          duration: (v.lengthText && v.lengthText.simpleText) || '',
-          views: (v.viewCountText && v.viewCountText.simpleText) || '',
-          published: (v.publishedTimeText && v.publishedTimeText.simpleText) || '',
-          isLive: (v.badges || []).some(
-            (b) => b.metadataBadgeRenderer && b.metadataBadgeRenderer.label === 'LIVE',
-          ),
-        });
+        const vm = mapVideoRenderer(it && it.videoRenderer);
+        if (vm) videos.push(vm);
+        const cm = mapChannelRenderer(it && it.channelRenderer);
+        if (cm) channels.push(cm);
       }
     }
   } catch {
     // malformed payload -> empty list
   }
-  return videos;
+  return { videos, channels };
 }
 
 function parsePlayer(data) {
@@ -313,7 +508,238 @@ async function handleYtSearch(reqUrl, req, res) {
     return ytJson(res, { error: String((e && e.message) || e) }, 502);
   }
   harvestVisitorData(data);
-  return ytJson(res, { videos: parseSearchResults(data) });
+  const parsed = parseSearchResults(data);
+  return ytJson(res, { videos: parsed.videos, channels: parsed.channels });
+}
+
+function ytBrowseContext() {
+  return {
+    context: {
+      client: { clientName: 'WEB', clientVersion: YT_WEB_VERSION, hl: 'en', gl: 'US' },
+      user: { lockedSafetyMode: false },
+      request: { useSsl: true },
+    },
+  };
+}
+
+// Channel page: header + the channel's videos and playlists.
+// The header now ships as pageHeaderRenderer (not c4TabbedHeaderRenderer),
+// and the Videos / Playlists tab params are read from the channel's own
+// tab endpoints — hardcoding them broke when YouTube changed them
+// (the old params now answer 400). One failing tab must not break the
+// others.
+function tabParams(headData, title, fallback) {
+  const tabs =
+    (headData &&
+      headData.contents &&
+      headData.contents.twoColumnBrowseResultsRenderer &&
+      headData.contents.twoColumnBrowseResultsRenderer.tabs) ||
+    [];
+  for (const t of tabs) {
+    const tr = t && t.tabRenderer;
+    if (tr && tr.title === title) {
+      const p =
+        tr.endpoint && tr.endpoint.browseEndpoint && tr.endpoint.browseEndpoint.params;
+      if (typeof p === 'string' && p) return p;
+    }
+  }
+  return fallback;
+}
+
+function parseChannelHeader(headData) {
+  const meta = (headData.metadata && headData.metadata.channelMetadataRenderer) || {};
+  const oldHeader = (headData.header && headData.header.c4TabbedHeaderRenderer) || {};
+  const vm =
+    (headData.header &&
+      headData.header.pageHeaderRenderer &&
+      headData.header.pageHeaderRenderer.content &&
+      headData.header.pageHeaderRenderer.content.pageHeaderViewModel) ||
+    {};
+  const sources =
+    (vm.image &&
+      vm.image.decoratedAvatarViewModel &&
+      vm.image.decoratedAvatarViewModel.avatar &&
+      vm.image.decoratedAvatarViewModel.avatar.avatarViewModel &&
+      vm.image.decoratedAvatarViewModel.avatar.avatarViewModel.image &&
+      vm.image.decoratedAvatarViewModel.avatar.avatarViewModel.image.sources) ||
+    [];
+  const rows =
+    (vm.metadata &&
+      vm.metadata.contentMetadataViewModel &&
+      vm.metadata.contentMetadataViewModel.metadataRows) ||
+    [];
+  const rowText = (i, j) => {
+    const row = rows[i] || {};
+    const p = (row.metadataParts || [])[j] || {};
+    return (
+      (p.text && p.text.content) ||
+      (p.avatarStack &&
+        p.avatarStack.avatarStackViewModel &&
+        p.avatarStack.avatarStackViewModel.text &&
+        p.avatarStack.avatarStackViewModel.text.content) ||
+      ''
+    );
+  };
+  const desc =
+    (vm.description &&
+      vm.description.descriptionPreviewViewModel &&
+      vm.description.descriptionPreviewViewModel.description &&
+      vm.description.descriptionPreviewViewModel.description.content) ||
+    '';
+  return {
+    title:
+      (vm.title && vm.title.dynamicTextViewModel && vm.title.dynamicTextViewModel.text && vm.title.dynamicTextViewModel.text.content) ||
+      ytTextRuns(meta.title) ||
+      ytTextRuns(oldHeader.title),
+    handle:
+      rowText(0, 0) ||
+      String(meta.vanityChannelUrl || '').replace(/^https?:\/\/(www\.)?youtube\.com\//, ''),
+    avatar:
+      (sources.length ? sources[sources.length - 1].url : '') ||
+      pickThumb(meta.avatar) ||
+      pickThumb(oldHeader.avatar),
+    subscribers: rowText(1, 0) || ytTextRuns(oldHeader.subscriberCountText),
+    videoCount: rowText(1, 1),
+    description: desc || ytTextRuns(meta.description),
+  };
+}
+
+async function handleYtChannel(reqUrl, res) {
+  const id = (reqUrl.searchParams.get('id') || '').trim();
+  if (!/^UC[A-Za-z0-9_-]{22}$/.test(id)) {
+    res.writeHead(400, { 'Content-Type': 'text/plain', ...CORS_HEADERS });
+    return res.end('Missing or invalid channel id');
+  }
+  const base = ytBrowseContext();
+  let headData;
+  try {
+    headData = await ytInnertube('browse', { ...base, browseId: id });
+  } catch (e) {
+    return ytJson(res, { error: String((e && e.message) || e) }, 502);
+  }
+  harvestVisitorData(headData);
+  const videosParams = tabParams(headData, 'Videos', 'EgZ2aWRlb3PyBgQKAjoA');
+  const playlistsParams = tabParams(headData, 'Playlists', 'EglwbGF5bGlzdHPyBgoKCEIGCgIQaCIA');
+  const [vids, pls] = await Promise.allSettled([
+    ytInnertube('browse', { ...base, browseId: id, params: videosParams }),
+    ytInnertube('browse', { ...base, browseId: id, params: playlistsParams }),
+  ]);
+  const out = { videos: [], playlists: [] };
+  const headerInfo = parseChannelHeader(headData);
+  out.channelTitle = headerInfo.title;
+  if (vids.status === 'fulfilled') collectBrowseItems(vids.value, out);
+  if (pls.status === 'fulfilled') collectBrowseItems(pls.value, out);
+  return ytJson(res, {
+    channelId: id,
+    ...headerInfo,
+    videos: dedupBy(out.videos, 'videoId').slice(0, 60),
+    playlists: dedupBy(out.playlists, 'playlistId').slice(0, 60),
+  });
+}
+
+// Find an innertube continuation token anywhere in a browse response
+// (the playlist list paginates: first page + continuation pages).
+function findContinuationToken(node, depth = 0) {
+  if (!node || depth > 12) return null;
+  if (Array.isArray(node)) {
+    for (const el of node) {
+      const t = findContinuationToken(el, depth + 1);
+      if (t) return t;
+    }
+    return null;
+  }
+  if (typeof node !== 'object') return null;
+  if (node.continuationCommand && typeof node.continuationCommand.token === 'string') {
+    return node.continuationCommand.token;
+  }
+  for (const k of Object.keys(node)) {
+    const t = findContinuationToken(node[k], depth + 1);
+    if (t) return t;
+  }
+  return null;
+}
+
+function parsePlaylistHeader(data) {
+  const meta = (data.metadata && data.metadata.playlistMetadataRenderer) || {};
+  const pageHeader = (data.header && data.header.pageHeaderRenderer) || {};
+  const vm = (pageHeader.content && pageHeader.content.pageHeaderViewModel) || {};
+  const old = (data.header && data.header.playlistHeaderRenderer) || {};
+  const rows =
+    (vm.metadata &&
+      vm.metadata.contentMetadataViewModel &&
+      vm.metadata.contentMetadataViewModel.metadataRows) ||
+    [];
+  // A metadata part's text can sit at part.text.content — or, when the
+  // part carries an avatar, at part.avatarStack.avatarStackViewModel.text.
+  const partText = (p) =>
+    (p && p.text && p.text.content) ||
+    (p && p.avatarStack && p.avatarStack.avatarStackViewModel && p.avatarStack.avatarStackViewModel.text && p.avatarStack.avatarStackViewModel.text.content) ||
+    '';
+  const rowText = (i, j) => {
+    const row = rows[i] || {};
+    return partText((row.metadataParts || [])[j] || {});
+  };
+  let videoCount = '';
+  for (const r of rows) {
+    for (const p of r.metadataParts || []) {
+      const t = partText(p);
+      if (/video/i.test(t)) videoCount = t;
+    }
+  }
+  const ownerRaw = rowText(0, 0) || ytTextRuns(old.ownerText);
+  return {
+    title:
+      (vm.title &&
+        vm.title.dynamicTextViewModel &&
+        vm.title.dynamicTextViewModel.text &&
+        vm.title.dynamicTextViewModel.text.content) ||
+      pageHeader.pageTitle ||
+      ytTextRuns(meta.title) ||
+      ytTextRuns(old.title),
+    owner: ownerRaw.replace(/^by\s+/i, ''),
+    videoCount: videoCount || ytTextRuns(old.numVideosText),
+    description: ytTextRuns(meta.description),
+  };
+}
+
+// Playlist page: the playlist's videos (browseId VL<playlistId>).
+// The first page holds only the first video; the rest come from
+// continuation pages (up to 3 extra pages, ~100 videos).
+async function handleYtPlaylist(reqUrl, res) {
+  const id = (reqUrl.searchParams.get('id') || '').trim();
+  if (!/^[A-Za-z0-9_-]{10,50}$/.test(id)) {
+    res.writeHead(400, { 'Content-Type': 'text/plain', ...CORS_HEADERS });
+    return res.end('Missing or invalid playlist id');
+  }
+  let data;
+  try {
+    data = await ytInnertube('browse', { ...ytBrowseContext(), browseId: 'VL' + id });
+  } catch (e) {
+    return ytJson(res, { error: String((e && e.message) || e) }, 502);
+  }
+  harvestVisitorData(data);
+  const headerInfo = parsePlaylistHeader(data);
+  const out = { videos: [], playlists: [] };
+  out.channelTitle = headerInfo.owner;
+  collectBrowseItems(data, out);
+  let token = findContinuationToken(data);
+  let pages = 0;
+  while (token && pages < 3) {
+    pages++;
+    let cont;
+    try {
+      cont = await ytInnertube('browse', { ...ytBrowseContext(), continuation: token });
+    } catch {
+      break;
+    }
+    collectBrowseItems(cont, out);
+    token = findContinuationToken(cont);
+  }
+  return ytJson(res, {
+    playlistId: id,
+    ...headerInfo,
+    videos: dedupBy(out.videos, 'videoId').slice(0, 100),
+  });
 }
 
 async function handleYtPlayer(reqUrl, res) {
@@ -590,6 +1016,12 @@ const server = http.createServer(async (req, res) => {
     }
     if (reqUrl.pathname === '/yt/player' && req.method === 'GET') {
       return handleYtPlayer(reqUrl, res);
+    }
+    if (reqUrl.pathname === '/yt/channel' && req.method === 'GET') {
+      return handleYtChannel(reqUrl, res);
+    }
+    if (reqUrl.pathname === '/yt/playlist' && req.method === 'GET') {
+      return handleYtPlaylist(reqUrl, res);
     }
     if (reqUrl.pathname === '/yt/video' && req.method === 'GET') {
       return handleYtStream(reqUrl, req, res, ['googlevideo.com']);
