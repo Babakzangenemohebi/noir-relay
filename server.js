@@ -132,14 +132,18 @@ const YT_VISIONOS = {
 
 // visitorData is an anonymous session id, not a credential. Cached in
 // memory for a few hours; refreshed on failure.
+//
+// It must NEVER block /yt/player: on the hosted relays the page fetches
+// below can hang or fail per video, and a blocked player call used to
+// surface as a bare Cloudflare 502 with no JSON at all. So a player call
+// uses whatever is cached (or nothing — VISIONOS tolerates a missing
+// visitorData) and a refresh runs in the background.
 let visitorCache = { value: null, fetchedAt: 0 };
 const VISITOR_TTL_MS = 4 * 60 * 60 * 1000;
+let visitorRefreshPromise = null;
 
-async function getVisitorData(videoId, forceRefresh = false) {
+async function fetchVisitorDataFromPages(videoId) {
   const now = Date.now();
-  if (!forceRefresh && visitorCache.value && now - visitorCache.fetchedAt < VISITOR_TTL_MS) {
-    return visitorCache.value;
-  }
   const urls = [
     `https://www.youtube.com/embed/${encodeURIComponent(videoId || 'aqz-KE-bpKQ')}?html5=1`,
     `https://www.youtube.com/watch?v=${encodeURIComponent(videoId || 'aqz-KE-bpKQ')}`,
@@ -147,7 +151,7 @@ async function getVisitorData(videoId, forceRefresh = false) {
   for (const pageUrl of urls) {
     try {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 20000);
+      const timer = setTimeout(() => controller.abort(), 5000);
       const page = await fetch(pageUrl, {
         headers: { 'User-Agent': USER_AGENT, Accept: 'text/html' },
         signal: controller.signal,
@@ -163,6 +167,30 @@ async function getVisitorData(videoId, forceRefresh = false) {
       // try the next source
     }
   }
+  return visitorCache.value;
+}
+
+function refreshVisitorDataBackground(videoId) {
+  if (visitorRefreshPromise) return;
+  visitorRefreshPromise = (async () => {
+    try {
+      await fetchVisitorDataFromPages(videoId);
+    } catch {
+      // background only — never throws
+    } finally {
+      visitorRefreshPromise = null;
+    }
+  })();
+}
+
+function getVisitorData(videoId) {
+  const now = Date.now();
+  if (visitorCache.value && now - visitorCache.fetchedAt < VISITOR_TTL_MS) {
+    return visitorCache.value;
+  }
+  // Stale or missing: refresh in the background, proceed with what we
+  // have (possibly null). Never await the page fetches here.
+  refreshVisitorDataBackground(videoId);
   return visitorCache.value;
 }
 
@@ -755,8 +783,64 @@ async function handleYtPlayer(reqUrl, res) {
     res.writeHead(400, { 'Content-Type': 'text/plain', ...CORS_HEADERS });
     return res.end('Missing or invalid videoId parameter');
   }
-  const doPlayer = async (visitorData) => {
-    const client = { ...YT_VISIONOS, hl: 'en', gl: 'US' };
+  // The handler must ALWAYS answer with JSON: a dropped connection
+  // surfaces to the TV as a bare Cloudflare 502 and the site cannot
+  // retry it. So the whole body runs under a ~20s deadline that answers
+  // {"error":"player timeout"} if anything hangs, and every send goes
+  // through safeJson (single response, never throws).
+  let responded = false;
+  const safeJson = (data, status = 200) => {
+    if (responded) return;
+    responded = true;
+    try {
+      ytJson(res, data, status);
+    } catch {
+      try {
+        res.end();
+      } catch {}
+    }
+  };
+  const deadline = setTimeout(() => safeJson({ error: 'player timeout' }, 502), 20000);
+  try {
+    await runYtPlayer(videoId, safeJson);
+  } catch (e) {
+    safeJson({ error: String((e && e.message) || e) }, 502);
+  } finally {
+    clearTimeout(deadline);
+  }
+}
+
+// Innertube player clients, tried in order. VISIONOS is the one that
+// returns a plain HLS manifest; WEB and iOS are fallbacks — a datacenter
+// IP can get a refusal from one client while another still answers.
+const YT_IOS_UA =
+  'Mozilla/5.0 (iPhone; CPU iPhone OS 17_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+const YT_PLAYER_CLIENTS = [
+  { client: YT_VISIONOS, ua: VISIONOS_UA, clientName: 101, clientVersion: '1.02' },
+  {
+    client: { clientName: 'WEB', clientVersion: YT_WEB_VERSION },
+    ua: USER_AGENT,
+    clientName: 1,
+    clientVersion: YT_WEB_VERSION,
+  },
+  {
+    client: {
+      clientName: 'IOS',
+      clientVersion: '19.09.3',
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iOS',
+      osVersion: '17.7.1',
+    },
+    ua: YT_IOS_UA,
+    clientName: 5,
+    clientVersion: '19.09.3',
+  },
+];
+
+async function runYtPlayer(videoId, safeJson) {
+  const doPlayer = async (visitorData, spec) => {
+    const client = { ...spec.client, hl: 'en', gl: 'US' };
     if (visitorData) client.visitorData = visitorData;
     return ytInnertube(
       'player',
@@ -770,36 +854,45 @@ async function handleYtPlayer(reqUrl, res) {
         racyCheckOk: true,
         videoId,
       },
-      { ua: VISIONOS_UA, clientName: 101, clientVersion: '1.02', visitorData },
+      { ua: spec.ua, clientName: spec.clientName, clientVersion: spec.clientVersion, visitorData },
     );
   };
-  let visitorData = await getVisitorData(videoId);
-  let data;
-  try {
-    data = await doPlayer(visitorData);
-  } catch (e) {
-    return ytJson(res, { error: String((e && e.message) || e) }, 502);
-  }
-  let parsed = parsePlayer(data);
-  if (parsed.playability !== 'OK' || !parsed.hlsManifestUrl) {
-    const fresh = await getVisitorData(videoId, true);
-    if (fresh && fresh !== visitorData) {
-      try {
-        data = await doPlayer(fresh);
-        parsed = parsePlayer(data);
-      } catch {
-        // keep the first result
-      }
+  let visitorData = getVisitorData(videoId);
+  if (!visitorData) {
+    // Cold start: most videos need a visitorData — without one YouTube
+    // 400s the player call on every client (verified locally: the first
+    // call after a restart failed, the second — cache warm — worked).
+    // Wait briefly for the background refresh; bounded, so the 20s
+    // handler deadline still holds. If it never lands, proceed with
+    // null and let the site retry the next round.
+    const started = Date.now();
+    while (!visitorCache.value && Date.now() - started < 6000) {
+      await new Promise((r) => setTimeout(r, 200));
     }
+    visitorData = visitorCache.value;
   }
-  if (parsed.playability !== 'OK' || !parsed.hlsManifestUrl) {
-    return ytJson(
-      res,
-      { error: 'video not playable', reason: parsed.playabilityReason || parsed.playability, ...parsed },
-      502,
-    );
+  let lastParsed = null;
+  let lastError = '';
+  for (const spec of YT_PLAYER_CLIENTS) {
+    let data;
+    try {
+      data = await doPlayer(visitorData, spec);
+      harvestVisitorData(data);
+    } catch (e) {
+      lastError = String((e && e.message) || e);
+      continue;
+    }
+    const parsed = parsePlayer(data);
+    lastParsed = parsed;
+    if (parsed.playability === 'OK' && parsed.hlsManifestUrl) {
+      return safeJson(parsed);
+    }
+    lastError = parsed.playabilityReason || parsed.playability || 'no hls manifest';
   }
-  return ytJson(res, parsed);
+  return safeJson(
+    { error: 'video not playable', reason: lastError, ...(lastParsed || {}) },
+    502,
+  );
 }
 
 // Stream a byte proxy (video / thumbnail). Streams — never buffers a whole
@@ -1095,25 +1188,25 @@ const server = http.createServer(async (req, res) => {
 
     // ---- YouTube routes (same contract as the Cloudflare worker) ----
     if (reqUrl.pathname === '/yt/search' && (req.method === 'GET' || req.method === 'POST')) {
-      return handleYtSearch(reqUrl, req, res);
+      return await handleYtSearch(reqUrl, req, res);
     }
     if (reqUrl.pathname === '/yt/player' && req.method === 'GET') {
-      return handleYtPlayer(reqUrl, res);
+      return await handleYtPlayer(reqUrl, res);
     }
     if (reqUrl.pathname === '/yt/channel' && req.method === 'GET') {
-      return handleYtChannel(reqUrl, res);
+      return await handleYtChannel(reqUrl, res);
     }
     if (reqUrl.pathname === '/yt/playlist' && req.method === 'GET') {
-      return handleYtPlaylist(reqUrl, res);
+      return await handleYtPlaylist(reqUrl, res);
     }
     if (reqUrl.pathname === '/yt/video' && req.method === 'GET') {
-      return handleYtStream(reqUrl, req, res, ['googlevideo.com']);
+      return await handleYtStream(reqUrl, req, res, ['googlevideo.com']);
     }
     if (reqUrl.pathname === '/yt/thumb' && req.method === 'GET') {
-      return handleYtStream(reqUrl, req, res, ['i.ytimg.com', 'yt3.ggpht.com', 'lh3.googleusercontent.com']);
+      return await handleYtStream(reqUrl, req, res, ['i.ytimg.com', 'yt3.ggpht.com', 'lh3.googleusercontent.com']);
     }
     if (reqUrl.pathname === '/yt/api' && (req.method === 'GET' || req.method === 'POST')) {
-      return handleYtApi(reqUrl, req, res);
+      return await handleYtApi(reqUrl, req, res);
     }
     if (reqUrl.pathname.startsWith('/yt/')) {
       res.writeHead(404, { 'Content-Type': 'text/plain', ...CORS_HEADERS });
@@ -1122,7 +1215,7 @@ const server = http.createServer(async (req, res) => {
 
     // ---- Generic catalogue proxy (download sources) ----
     if (reqUrl.pathname === '/fetch' && (req.method === 'GET' || req.method === 'POST')) {
-      return handleFetch(reqUrl, req, res);
+      return await handleFetch(reqUrl, req, res);
     }
 
     if (reqUrl.pathname === '/hls' && req.method === 'GET') {
@@ -1194,8 +1287,18 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     return res.end('not found');
   } catch {
-    res.writeHead(500, { 'Content-Type': 'text/plain' });
-    return res.end('internal error');
+    // A handler rejection used to escape (plain `return handler(...)`
+    // does not await), killing the response with no body — the bare
+    // Cloudflare 502 the TV saw. Now every rejection lands here and
+    // still answers JSON.
+    try {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS });
+        res.end(JSON.stringify({ error: 'internal error' }));
+      } else {
+        res.end();
+      }
+    } catch {}
   }
 });
 
