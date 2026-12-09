@@ -788,6 +788,14 @@ async function handleYtPlayer(reqUrl, res) {
   // retry it. So the whole body runs under a ~20s deadline that answers
   // {"error":"player timeout"} if anything hangs, and every send goes
   // through safeJson (single response, never throws).
+  //
+  // NOTE (verified 2026-12-09): the Cloudflare-fronted Node relays
+  // (Altare, Enzonic) NEVER deliver a 5xx body to the client — any 5xx
+  // status from the origin is replaced by Cloudflare's generic HTML
+  // 502 page (a 404 passes through, a 502 does not). So player
+  // failures ride on HTTP 200 + {"error":...} instead of 502: the
+  // site reads the JSON reason and retries, instead of seeing a bare
+  // dropped connection it cannot retry.
   let responded = false;
   const safeJson = (data, status = 200) => {
     if (responded) return;
@@ -800,11 +808,11 @@ async function handleYtPlayer(reqUrl, res) {
       } catch {}
     }
   };
-  const deadline = setTimeout(() => safeJson({ error: 'player timeout' }, 502), 20000);
+  const deadline = setTimeout(() => safeJson({ error: 'player timeout' }, 200), 20000);
   try {
     await runYtPlayer(videoId, safeJson);
   } catch (e) {
-    safeJson({ error: String((e && e.message) || e) }, 502);
+    safeJson({ error: String((e && e.message) || e) }, 200);
   } finally {
     clearTimeout(deadline);
   }
@@ -889,9 +897,13 @@ async function runYtPlayer(videoId, safeJson) {
     }
     lastError = parsed.playabilityReason || parsed.playability || 'no hls manifest';
   }
+  // Player failures ride on HTTP 200 + {"error":...} (see the note in
+  // handleYtPlayer): a 5xx from the origin is replaced by Cloudflare's
+  // generic HTML 502 page on the Node relays, so the site would never
+  // see the JSON reason.
   return safeJson(
     { error: 'video not playable', reason: lastError, ...(lastParsed || {}) },
-    502,
+    200,
   );
 }
 
