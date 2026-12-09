@@ -16,6 +16,13 @@
 //   GET /yt/thumb?url=..  -> thumbnail proxy (i.ytimg.com / yt3.ggpht.com)
 //   GET|POST /yt/api?url=.. -> dumb proxy for YouTube Data API v3
 //                               (forwards Authorization, stores nothing)
+//   GET|POST /fetch?url=.. -> generic JSON/API proxy for the NOIR TV
+//       «دانلود مستقیم» catalogues (Filmju / Donya-ye Serial / Next Movie /
+//       9movie only — strict host allow-list; http allowed, Filmju is
+//       http-only). Forwards method, body, Content-Type / Authorization /
+//       Platform / User-Agent / Accept; passes upstream status + body +
+//       Content-Type through, CORS *, no-store. No rewriting, no caching,
+//       no stored secrets/tokens. 45s upstream deadline.
 //
 // Only Node built-ins are used (http/https + global fetch). No npm dependencies.
 'use strict';
@@ -915,6 +922,82 @@ async function handleYtApi(reqUrl, req, res) {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/* Generic catalogue proxy — /fetch (added 2026-12-09)                */
+/*                                                                    */
+/* Same contract as the Cloudflare worker's handleFetch: a generic    */
+/* JSON/API proxy for the NOIR TV «دانلود مستقیم» section's four      */
+/* catalogue sources. Allowlist is STRICT (exact host or subdomain).  */
+/* Filmju is http-only, so http: is allowed here (unlike /yt/*).     */
+/* ------------------------------------------------------------------ */
+
+const FETCH_HOSTS = [
+  'downloadfilesdirectlinktest.ir',
+  'donya-api.top',
+  'mihan-cdn.com',
+  '9movie.info',
+];
+
+function fetchHostOk(hostname) {
+  return FETCH_HOSTS.some((h) => hostname === h || hostname.endsWith('.' + h));
+}
+
+async function handleFetch(reqUrl, req, res) {
+  const target = reqUrl.searchParams.get('url');
+  if (!target) {
+    res.writeHead(400, { 'Content-Type': 'text/plain', ...CORS_HEADERS });
+    return res.end('Missing url parameter');
+  }
+  let targetUrl;
+  try {
+    targetUrl = new URL(target);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'text/plain', ...CORS_HEADERS });
+    return res.end('Bad url');
+  }
+  if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
+    res.writeHead(400, { 'Content-Type': 'text/plain', ...CORS_HEADERS });
+    return res.end('Only http(s) urls');
+  }
+  if (!fetchHostOk(targetUrl.hostname)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain', ...CORS_HEADERS });
+    return res.end('Host not allowed');
+  }
+  let upstream;
+  try {
+    const headers = {};
+    for (const name of ['content-type', 'authorization', 'platform', 'user-agent', 'accept']) {
+      const v = req.headers[name];
+      if (v) headers[name] = v;
+    }
+    let body;
+    if (req.method === 'POST') {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      body = Buffer.concat(chunks);
+    }
+    upstream = await fetch(targetUrl.toString(), {
+      method: req.method === 'POST' ? 'POST' : 'GET',
+      headers,
+      body,
+      redirect: 'follow',
+      signal: AbortSignal.timeout(45000),
+    });
+  } catch {
+    res.writeHead(502, { 'Content-Type': 'text/plain', ...CORS_HEADERS });
+    return res.end('Upstream fetch failed');
+  }
+  const outHeaders = { ...CORS_HEADERS, 'Cache-Control': 'no-store' };
+  const ct = upstream.headers.get('content-type');
+  if (ct) outHeaders['Content-Type'] = ct;
+  res.writeHead(upstream.status, outHeaders);
+  if (upstream.body) {
+    Readable.fromWeb(upstream.body).pipe(res);
+  } else {
+    res.end();
+  }
+}
+
 // Fetch an upstream URL, following redirects (max 5). Resolves with the
 // final status, headers, buffered body and final URL after redirects.
 // The deadline bounds the WHOLE fetch including redirects: each hop
@@ -1035,6 +1118,11 @@ const server = http.createServer(async (req, res) => {
     if (reqUrl.pathname.startsWith('/yt/')) {
       res.writeHead(404, { 'Content-Type': 'text/plain', ...CORS_HEADERS });
       return res.end('Unknown yt route');
+    }
+
+    // ---- Generic catalogue proxy (download sources) ----
+    if (reqUrl.pathname === '/fetch' && (req.method === 'GET' || req.method === 'POST')) {
+      return handleFetch(reqUrl, req, res);
     }
 
     if (reqUrl.pathname === '/hls' && req.method === 'GET') {

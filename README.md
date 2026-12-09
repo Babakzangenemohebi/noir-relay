@@ -18,6 +18,13 @@ everything through this relay and never contacts the filtered host directly.
 - `GET /yt/thumb?url=<thumbnail URL>` — thumbnail proxy.
 - `GET|POST /yt/api?url=<googleapis URL>` — dumb proxy for YouTube Data API
   v3 (forwards `Authorization`, stores nothing).
+- `GET|POST /fetch?url=<target URL>` — generic JSON/API proxy for the NOIR TV
+  «دانلود مستقیم» catalogues (Filmju / Donya-ye Serial / Next Movie /
+  9movie only — strict host allow-list; `http` allowed, Filmju is
+  http-only). Forwards method, body, `Content-Type` / `Authorization` /
+  `Platform` / `User-Agent` / `Accept`; passes upstream status + body +
+  `Content-Type` through, CORS `*`, `no-store`. No rewriting, no caching,
+  no stored secrets/tokens. 45s upstream deadline.
 
 No secrets, cookies or tokens are stored in this server. The YouTube
 innertube key in `server.js` is the public WEB client key that youtube.com
